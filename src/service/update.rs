@@ -42,9 +42,16 @@ fn user_agent() -> String {
     )
 }
 
+fn format_http_error(error: reqwest::Error) -> String {
+    // Display alone hides DNS/TCP/TLS/timeout causes. Remove the request URL
+    // before rendering the chain: redirected asset URLs can contain signed queries.
+    format!("{:#}", anyhow::Error::new(error.without_url()))
+}
+
 /// Build a reqwest `Client` for GitHub API or asset download.
 ///
-/// `use_proxy = true` → lets reqwest use the environment proxy (no `.no_proxy()`).
+/// `use_proxy = true` → automatic environment/Windows static proxy discovery.
+/// Requires reqwest's `system-proxy` feature; it does not evaluate PAC/WPAD.
 /// `use_proxy = false` → calls `.no_proxy()` for a direct connection.
 fn build_github_client(use_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
@@ -55,7 +62,7 @@ fn build_github_client(use_proxy: bool, timeout_secs: u64) -> Result<reqwest::Cl
     }
     builder
         .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))
+        .map_err(|e| format!("Failed to build HTTP client: {}", format_http_error(e)))
 }
 
 /// Returns true when the HTTP status and response body indicate a GitHub
@@ -111,7 +118,7 @@ async fn do_check_update(use_proxy: bool) -> Result<Option<(String, String, Stri
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+        .map_err(|e| format!("Request failed: {}", format_http_error(e)))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -152,7 +159,7 @@ async fn do_check_update(use_proxy: bool) -> Result<Option<(String, String, Stri
     let release: GitHubRelease = resp
         .json()
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| format!("Failed to parse response: {}", format_http_error(e)))?;
 
     let local = env!("CARGO_PKG_VERSION");
 
@@ -176,48 +183,53 @@ async fn do_check_update(use_proxy: bool) -> Result<Option<(String, String, Stri
 
 /// Check GitHub Releases for a newer version.
 ///
-/// Proxy strategy: **direct first** (`no_proxy`), then fall back to **environment proxy**
-/// if the direct request fails with a network error. If the environment proxy request
-/// also fails, the error is reported with rate-limit details when applicable.
+/// Proxy strategy: **direct first** (`no_proxy`), then fall back to automatic
+/// environment/Windows static proxy discovery. Both errors are retained on failure,
+/// including rate-limit details when applicable.
 ///
 /// Returns `Some((tag, release_url, download_url))` if an update is available,
 /// `None` if up to date, or `Err(message)` if the check failed.
 pub async fn check_update() -> Result<Option<(String, String, String)>, String> {
     // ── Try direct (no_proxy) first ──────────────────────
-    match do_check_update(false).await {
+    let direct_err = match do_check_update(false).await {
         Ok(result) => return Ok(result),
         Err(direct_err) => {
             tracing::info!(
-                "[Update] Direct API check failed: {} — falling back to environment proxy",
+                "[Update] Direct API check failed: {} — falling back to automatic proxy",
                 direct_err
             );
+            direct_err
         }
-    }
+    };
 
-    // ── Fallback to environment proxy ─────────────────────────
-    do_check_update(true).await
+    // ── Fallback to automatic proxy ──────────────────────────
+    do_check_update(true).await.map_err(|proxy_err| {
+        format!(
+            "direct API check failed: {direct_err}; automatic proxy API check failed: {proxy_err}"
+        )
+    })
 }
 
-/// Download an asset with environment-proxy-first strategy.
-/// Tries environment proxy, then falls back to direct on failure.
+/// Download with automatic environment/Windows static proxy discovery first,
+/// then fall back to direct on failure.
 async fn download_asset(url: &str) -> Result<Vec<u8>, String> {
-    // ── Try environment proxy first ──────────────────────────
-    match do_download(url, true).await {
+    // ── Try automatic proxy first ────────────────────────────
+    let proxy_err = match do_download(url, true).await {
         Ok(bytes) => return Ok(bytes),
         Err(sys_err) => {
             tracing::info!(
-                "[Update] Environment proxy download failed: {} — falling back to direct",
+                "[Update] Automatic proxy download failed: {} — falling back to direct",
                 sys_err
             );
+            sys_err
         }
-    }
+    };
 
     // ── Fallback to direct ─────────────────────────────
     match do_download(url, false).await {
         Ok(bytes) => Ok(bytes),
         Err(direct_err) => Err(format!(
-            "environment proxy download failed; direct download failed: {}",
-            direct_err
+            "automatic proxy download failed: {proxy_err}; direct download failed: {direct_err}"
         )),
     }
 }
@@ -228,14 +240,14 @@ async fn do_download(url: &str, use_proxy: bool) -> Result<Vec<u8>, String> {
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("download request failed: {}", e))?;
+        .map_err(|e| format!("download request failed: {}", format_http_error(e)))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
     resp.bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| format!("download read failed: {}", e))
+        .map_err(|e| format!("download read failed: {}", format_http_error(e)))
 }
 
 fn app_log(msg: &str) {
@@ -334,7 +346,7 @@ pub async fn perform_update(state: SharedState, version: String, download_url: S
     let download_path = dir.join(format!("{}.download", download_filename));
     let final_path = dir.join(&download_filename);
 
-    // Download the asset: environment proxy first, direct fallback
+    // Download the asset: automatic proxy first, direct fallback
     let bytes = match download_asset(&download_url).await {
         Ok(b) => b,
         Err(e) => {
@@ -577,6 +589,9 @@ try {
     exit 1
 }
 "#;
+
+#[cfg(test)]
+mod network_tests;
 
 #[cfg(test)]
 mod tests {

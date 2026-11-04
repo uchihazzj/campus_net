@@ -68,11 +68,15 @@ Get-Content C:\ProgramData\CampusNetClient\app.log -Encoding UTF8
 
 ## 自动更新
 
-更新需要 exe 所在目录可写，并能访问 GitHub。检查更新先直连、失败后尝试环境变量代理；下载先尝试环境变量代理，再回退直连，当前不读取 Windows 系统代理设置。
+更新需要 exe 所在目录可写，并能访问 GitHub。检查更新先直连，失败后尝试自动代理；下载先尝试自动代理，失败后回退直连。自动代理由 reqwest 读取环境变量及 Windows 系统静态代理，支持常见的单一 HTTP 代理地址；显式的 `HTTP_PROXY` / `HTTPS_PROXY` 优先于对应的系统代理设置，`NO_PROXY` 会影响绕过规则。这只影响 GitHub 更新请求，不修改系统代理设置，校园网认证与探测仍禁用 HTTP 代理。
+
+旧版构建关闭了 reqwest 默认功能且未启用 `system-proxy`，只能读取环境变量代理。浏览器如果使用 Windows 系统代理，可能能下载，而旧版客户端的“代理下载”实际上仍在直连。版本查询访问 `api.github.com`，安装包下载访问 `github.com` 并可能重定向到 GitHub CDN；查询成功并不代表安装包下载链路可达。
+
+浏览器专用代理扩展、PAC/WPAD 自动代理脚本和 Windows 集成代理认证不能由当前更新客户端直接复用。若代理软件只开启这些模式，请使用其 HTTP / mixed 端口配置 Windows 手动代理或进程环境变量，并重新启动客户端；当前构建未启用 SOCKS 支持。只有 `ALL_PROXY` 时，Windows 已填入的对应协议静态代理可能先被选中，排查时建议明确配置 `HTTPS_PROXY`。更新连接仍校验 TLS 证书。
 
 | 现象 | 排查方法 |
 | --- | --- |
-| 检查或下载失败 | 查看错误信息，检查 GitHub 访问和环境变量代理；也可从 [Releases](https://github.com/uchihazzj/campus_net/releases) 手动下载 |
+| 检查或下载失败 | 查看同时保留的自动代理与直连错误及底层原因，区分 DNS、连接、TLS、超时或 HTTP 状态错误；检查环境变量、系统静态代理和 GitHub CDN 可达性，也可从 [Releases](https://github.com/uchihazzj/campus_net/releases) 手动下载 |
 | 替换或重启失败 | 查看 exe 目录中的 `updater.log`，保留 `.exe.bak` 以便恢复 |
 | 点击更新后程序退出但未重新出现 | 替换脚本可能未成功启动；先查看日志和备份，再手动启动客户端 |
 
