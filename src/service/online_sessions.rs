@@ -119,7 +119,7 @@ fn claim(state: &SharedState, index: usize, now: Instant) -> Option<Ticket> {
     if !s.config.enable_online_sessions || s.authentication_busy() || s.diagnostics.running() {
         return None;
     }
-    let user = s.config.users.get(index)?.clone();
+    let user = s.config.users.get(index)?;
     let entry = s.online_sessions.get(index)?;
     if entry.status == QueryStatus::Loading
         || entry
@@ -140,6 +140,7 @@ fn claim(state: &SharedState, index: usize, now: Instant) -> Option<Ticket> {
             return None;
         }
     };
+    let user = user.clone();
     s.online_sessions_sequence = s.online_sessions_sequence.wrapping_add(1);
     let ticket = Ticket {
         index,
@@ -314,15 +315,21 @@ async fn run_scheduler(state: SharedState) {
         let count = {
             let mut s = state.lock().unwrap();
             s.ensure_statuses();
-            let base = service_base(&s.config).ok();
-            let source = cached_source(&s);
-            cache.retain(|entry| {
-                s.config.enable_online_sessions
-                    && s.config.users.contains(&entry.user)
-                    && base.as_ref() == Some(&entry.base)
-                    && source == Some(entry.source)
-            });
-            s.config.users.len()
+            if !s.config.enable_online_sessions || s.config.users.is_empty() {
+                cache.clear();
+                0
+            } else {
+                if !cache.is_empty() {
+                    let base = service_base(&s.config).ok();
+                    let source = cached_source(&s);
+                    cache.retain(|entry| {
+                        base.as_ref() == Some(&entry.base)
+                            && source == Some(entry.source)
+                            && s.config.users.contains(&entry.user)
+                    });
+                }
+                s.config.users.len()
+            }
         };
         for index in 0..count {
             let Some(ticket) = claim(&state, index, Instant::now()) else {

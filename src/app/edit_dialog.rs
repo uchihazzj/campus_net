@@ -84,16 +84,16 @@ impl CampusNetApp {
         let mut save = false;
         let auth_busy = self.state.lock().unwrap().authentication_busy();
         egui::Window::new(title)
-            .id(egui::Id::new("account_edit"))
+            .id(egui::Id::unique("account_edit"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width((ctx.screen_rect().width() - 48.0).clamp(200.0, 400.0))
+            .default_width((ctx.content_rect().width() - 48.0).clamp(200.0, 400.0))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("account_form")
-                    .max_height((ctx.screen_rect().height() - 165.0).max(70.0))
+                    .max_height((ctx.content_rect().height() - 165.0).max(70.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.label(t.field_username);
@@ -156,7 +156,7 @@ impl CampusNetApp {
                         )
                         .on_hover_text(t.field_if_name_hint);
                         if self.edit_network_rx.is_some() {
-                            ui.spinner();
+                            super::presentation::loading_indicator(ui);
                         } else if self.edit_interfaces.is_empty() {
                             ui.weak(t.no_interfaces);
                         }

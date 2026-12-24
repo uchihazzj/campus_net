@@ -238,11 +238,15 @@ async fn run_monitor_iteration(state: &SharedState, interval: u64, backoff_secs:
         {
             return interval;
         }
-        s.campus_ip = campus_ipv4.clone();
+        if s.campus_ip != campus_ipv4 {
+            s.campus_ip.clone_from(&campus_ipv4);
+            drop(s);
+            crate::service::request_ui_repaint();
+        }
     }
-    crate::service::request_ui_repaint();
 
-    let has_usable_ip = {
+    // Only inspect the per-account fallback bindings if auto-detection failed.
+    let has_usable_ip = campus_ipv4.is_some() || {
         let s = state.lock().unwrap();
         let users = s.config.users.clone();
         let statuses = s.user_statuses.clone();
@@ -250,7 +254,7 @@ async fn run_monitor_iteration(state: &SharedState, interval: u64, backoff_secs:
         any_usable_user_ip(&users, &statuses, &interfaces)
     };
 
-    if campus_ipv4.is_none() && !has_usable_ip {
+    if !has_usable_ip {
         let mut s = state.lock().unwrap();
         if s.authentication_busy()
             || s.online_query_busy
@@ -380,9 +384,11 @@ async fn run_monitor_iteration(state: &SharedState, interval: u64, backoff_secs:
         }
     } else {
         let mut s = state.lock().unwrap();
-        s.ipv4_internet = Ipv4InternetStatus::Disabled;
-        drop(s);
-        crate::service::request_ui_repaint();
+        if s.ipv4_internet != Ipv4InternetStatus::Disabled {
+            s.ipv4_internet = Ipv4InternetStatus::Disabled;
+            drop(s);
+            crate::service::request_ui_repaint();
+        }
     }
 
     // ── Auto-reconnect ──────────────────────────
@@ -531,6 +537,7 @@ pub fn spawn_monitor(state: SharedState) {
             s.add_log(format!("[INFO] Network monitor interval: {}s", iv));
             iv
         };
+        crate::service::request_ui_repaint();
         let mut backoff_secs = initial_interval;
 
         loop {
@@ -567,6 +574,7 @@ pub fn spawn_monitor(state: SharedState) {
                             e, MONITOR_CRASH_RESTART_SECS
                         ));
                     }
+                    crate::service::request_ui_repaint();
                     backoff_secs = MONITOR_CRASH_RESTART_SECS;
                 }
                 Err(_) => {

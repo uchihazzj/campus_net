@@ -1,5 +1,5 @@
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use egui::{RichText, ScrollArea};
 use tray_icon::TrayIcon;
@@ -29,7 +29,7 @@ pub(crate) use tray::FORCE_QUIT;
 pub struct CampusNetApp {
     state: SharedState,
     _tray_icon: Option<TrayIcon>,
-    window_hidden: bool,
+    window_hidden: Arc<AtomicBool>,
     pending_delete: Option<(usize, StoredUser)>,
     server_draft: String,
     server_original: String,
@@ -77,7 +77,7 @@ impl CampusNetApp {
         Self {
             state,
             _tray_icon: tray_icon,
-            window_hidden: false,
+            window_hidden: Arc::default(),
             pending_delete: None,
             server_draft: server.clone(),
             server_original: server,
@@ -95,6 +95,10 @@ impl CampusNetApp {
             edit_interfaces: Vec::new(),
             edit_network_rx: None,
         }
+    }
+
+    pub(crate) fn attach_ui(&self, ctx: egui::Context) {
+        crate::service::set_egui_ctx(ctx, self.window_hidden.clone());
     }
 
     fn t(&self) -> UiText {
@@ -156,7 +160,7 @@ impl CampusNetApp {
                     });
                 }
                 if query_busy {
-                    ui.spinner();
+                    presentation::loading_indicator(ui);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.heading(RichText::new(t.window_title).size(22.0).strong());
@@ -273,22 +277,22 @@ impl CampusNetApp {
     }
 
     /// Shared by the native app and offline, in-memory UI verification.
-    fn render_content(&mut self, ctx: &egui::Context) {
+    fn render_content(&mut self, root: &mut egui::Ui) {
         let dialog_open = self.show_add_dialog
             || self.editing_user_idx.is_some()
             || self.pending_delete.is_some();
-        egui::TopBottomPanel::bottom("version_footer")
+        egui::Panel::bottom("version_footer")
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0))
-                    .fill(ctx.style().visuals.window_fill()),
+                egui::Frame::side_top_panel(root.style())
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .fill(root.visuals().window_fill()),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.add_enabled_ui(!dialog_open, |ui| self.render_version_section(ui));
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16.0))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::central_panel(root.style()).inner_margin(16))
+            .show(root, |ui| {
                 ScrollArea::vertical()
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
@@ -302,57 +306,43 @@ impl CampusNetApp {
                         });
                     });
             });
-        self.render_edit_dialog(ctx);
-        self.render_delete_dialog(ctx);
+        self.render_edit_dialog(root.ctx());
+        self.render_delete_dialog(root.ctx());
     }
 }
 
 impl eframe::App for CampusNetApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    // eframe still calls logic for hidden windows when the tray or a task wakes it.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         tray::capture_main_hwnd(frame);
-        crate::service::set_egui_ctx(ctx.clone());
-        self.poll_edit_network_cache();
-
+        let show_requested = tray::take_show_request();
+        let force_quit = FORCE_QUIT.load(Ordering::SeqCst);
         let viewport = ctx.input(|i| i.viewport().clone());
-        window::remember_normal_size(
-            &mut self.state.lock().unwrap().config,
-            &viewport,
-            self.window_hidden,
-        );
-
-        if FORCE_QUIT.load(Ordering::SeqCst) {
-            tracing::info!("[MainLoop] FORCE_QUIT — sending Close");
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let hidden = self.window_hidden.load(Ordering::Relaxed);
+        if hidden && !show_requested && !viewport.close_requested() && !force_quit {
+            // A minimized HWND can stay iconic after hiding. Do not hide it again.
             return;
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
+        let (hide_to_tray, restore_size) = {
+            let mut s = self.state.lock().unwrap();
+            window::remember_normal_size(&mut s.config, &viewport, hidden);
+            (
+                s.config.minimize_to_tray && self._tray_icon.is_some(),
+                window::startup_size(s.config.window_width, s.config.window_height),
+            )
+        };
+        if viewport.close_requested() && !force_quit {
             self.save_config();
         }
-
-        self.render_content(ctx);
-
-        // Resolve tray requests after rendering so an in-flight close event
-        // cannot append a hide command after a request to show the window.
-        let hide_on_close =
-            self.state.lock().unwrap().config.minimize_to_tray && self._tray_icon.is_some();
-        let restore_size = {
-            let s = self.state.lock().unwrap();
-            window::startup_size(s.config.window_width, s.config.window_height)
-        };
-        match window::apply_visibility(
-            ctx,
-            tray::take_show_request(),
-            hide_on_close,
-            FORCE_QUIT.load(Ordering::SeqCst),
-            restore_size,
-        ) {
+        match window::apply_visibility(ctx, show_requested, hide_to_tray, force_quit, restore_size)
+        {
             window::WindowAction::Show => {
-                self.window_hidden = false;
+                self.window_hidden.store(false, Ordering::Release);
                 tray::show_window(restore_size);
             }
             window::WindowAction::Hide => {
-                self.window_hidden = true;
+                self.window_hidden.store(true, Ordering::Release);
                 self.state
                     .lock()
                     .unwrap()
@@ -360,8 +350,13 @@ impl eframe::App for CampusNetApp {
             }
             window::WindowAction::None | window::WindowAction::Quit => {}
         }
+    }
 
-        ctx.request_repaint_after(Duration::from_secs(1));
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.window_hidden.load(Ordering::Relaxed) {
+            self.poll_edit_network_cache();
+            self.render_content(ui);
+        }
     }
 }
 

@@ -22,6 +22,9 @@ fn serve_once(status: u16, body: &'static str) -> (String, std::thread::JoinHand
                 Err(e) => panic!("mock accept failed: {e}"),
             }
         };
+        // Windows inherits the listener's nonblocking mode. The client may
+        // still be writing its headers, so use the bounded blocking I/O below.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();

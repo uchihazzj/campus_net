@@ -75,12 +75,12 @@ pub(crate) fn install_window_restore_hook(
                 .map(|s| super::window::startup_size(s.config.window_width, s.config.window_height))
                 .unwrap_or(super::window::DEFAULT_SIZE);
             show_window(restore_size);
-            // Leave SHOW_REQUESTED for update() to sync egui's visibility and
+            // Leave SHOW_REQUESTED for logic() to sync egui's visibility and
             // cancel an older close-to-tray event. A consumed request is ignored.
             unsafe {
                 InvalidateRect(message.hwnd, std::ptr::null(), 0);
             }
-            crate::service::request_ui_repaint();
+            crate::service::wake_ui_for_restore();
         }
         true
     });
@@ -110,14 +110,14 @@ fn request_show_window() {
             }
         }
     }
-    crate::service::request_ui_repaint();
+    crate::service::wake_ui_for_restore();
 }
 
 pub(super) fn take_show_request() -> bool {
     SHOW_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
-/// Called only on the UI thread, from the message hook or App::update().
+/// Called only on the UI thread, from the message hook or App::logic().
 pub(super) fn show_window(restore_size: [f32; 2]) {
     if FORCE_QUIT.load(Ordering::SeqCst) {
         return;

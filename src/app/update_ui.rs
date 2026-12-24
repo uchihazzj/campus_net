@@ -39,7 +39,7 @@ impl CampusNetApp {
             match &status {
                 UpdateStatus::Idle => {}
                 UpdateStatus::Checking => {
-                    ui.spinner();
+                    super::presentation::loading_indicator(ui);
                     ui.weak(t.update_checking);
                 }
                 UpdateStatus::UpToDate => {
@@ -68,7 +68,7 @@ impl CampusNetApp {
                     ui.hyperlink_to(t.btn_open_release, release_url);
                 }
                 UpdateStatus::Downloading => {
-                    ui.spinner();
+                    super::presentation::loading_indicator(ui);
                     ui.colored_label(tone_color(ui, Tone::Warning), t.update_downloading);
                 }
                 UpdateStatus::PreparingUpdate => {

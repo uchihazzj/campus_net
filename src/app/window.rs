@@ -13,7 +13,7 @@ pub(super) enum WindowAction {
 pub(super) fn apply_visibility(
     ctx: &egui::Context,
     show_requested: bool,
-    hide_on_close: bool,
+    hide_to_tray: bool,
     force_quit: bool,
     restore_size: [f32; 2],
 ) -> WindowAction {
@@ -47,13 +47,16 @@ pub(super) fn apply_visibility(
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         return WindowAction::Show;
     }
-    if ctx.input(|i| i.viewport().close_requested()) {
-        if hide_on_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            return WindowAction::Hide;
-        }
+    let close = ctx.input(|i| i.viewport().close_requested());
+    if close && !hide_to_tray {
         return WindowAction::Quit;
+    }
+    if hide_to_tray && (close || ctx.input(|i| i.viewport().minimized == Some(true))) {
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        return WindowAction::Hide;
     }
     WindowAction::None
 }
@@ -125,7 +128,7 @@ pub(super) fn remember_normal_size(
 mod tests {
     use super::*;
 
-    fn visibility_output(close: bool, minimized: bool, force_quit: bool) -> egui::FullOutput {
+    fn visibility_output(close: bool, minimized: bool, force_quit: bool) -> egui::LogicOutput {
         let ctx = egui::Context::default();
         let mut input = egui::RawInput::default();
         let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
@@ -134,15 +137,48 @@ mod tests {
         if close {
             viewport.events.push(egui::ViewportEvent::Close);
         }
-        ctx.run(input, |ctx| {
+        ctx.run_logic(&input, |ctx| {
             apply_visibility(ctx, true, true, force_quit, DEFAULT_SIZE);
         })
     }
 
     #[test]
+    fn minimizing_hides_only_with_an_enabled_tray() {
+        for enabled in [false, true] {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(true);
+            let output = ctx.run_logic(&input, |ctx| {
+                let action = apply_visibility(ctx, false, enabled, false, DEFAULT_SIZE);
+                assert_eq!(
+                    action,
+                    if enabled {
+                        WindowAction::Hide
+                    } else {
+                        WindowAction::None
+                    }
+                );
+            });
+            let commands = output.viewport_commands.get(&egui::ViewportId::ROOT);
+            if enabled {
+                assert_eq!(
+                    commands.unwrap().as_slice(),
+                    &[egui::ViewportCommand::Visible(false)]
+                );
+            } else {
+                assert!(commands.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn tray_show_wins_over_a_pending_hide() {
         let output = visibility_output(true, false, false);
-        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
         assert!(commands
             .iter()
             .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
@@ -157,8 +193,7 @@ mod tests {
     #[test]
     fn showing_maximized_window_does_not_restore_normal_geometry() {
         let output = visibility_output(false, false, false);
-        assert!(!output.viewport_output[&egui::ViewportId::ROOT]
-            .commands
+        assert!(!output.viewport_commands[&egui::ViewportId::ROOT]
             .iter()
             .any(|cmd| matches!(cmd, egui::ViewportCommand::Minimized(false))));
     }
@@ -166,12 +201,11 @@ mod tests {
     #[test]
     fn showing_minimized_window_restores_and_forced_quit_still_exits() {
         let output = visibility_output(false, true, false);
-        assert!(output.viewport_output[&egui::ViewportId::ROOT]
-            .commands
+        assert!(output.viewport_commands[&egui::ViewportId::ROOT]
             .iter()
             .any(|cmd| matches!(cmd, egui::ViewportCommand::Minimized(false))));
         let output = visibility_output(true, true, true);
-        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
         assert!(commands
             .iter()
             .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
@@ -189,10 +223,10 @@ mod tests {
             viewport.inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into()));
             viewport.minimized = Some(false);
             viewport.maximized = Some(false);
-            let output = ctx.run(input, |ctx| {
+            let output = ctx.run_logic(&input, |ctx| {
                 apply_visibility(ctx, true, true, false, [800.0, 600.0]);
             });
-            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
             assert!(commands.iter().any(|cmd|
                 matches!(cmd, egui::ViewportCommand::InnerSize(size) if *size == egui::vec2(800.0, 600.0))
             ), "collapsed client {size:?} must get a usable size");
@@ -216,11 +250,10 @@ mod tests {
             viewport.minimized = Some(minimized);
             viewport.maximized = Some(maximized);
             viewport.fullscreen = Some(fullscreen);
-            let output = ctx.run(input, |ctx| {
+            let output = ctx.run_logic(&input, |ctx| {
                 apply_visibility(ctx, true, true, false, DEFAULT_SIZE);
             });
-            assert!(!output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
+            assert!(!output.viewport_commands[&egui::ViewportId::ROOT]
                 .iter()
                 .any(|cmd| matches!(
                     cmd,

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::service::config::AppConfig;
@@ -5,20 +6,38 @@ pub use crate::service::online_info::OnlineUserInfo;
 pub use crate::service::update::UpdateStatus;
 
 // ── UI repaint signal ──────────────────────────────────
-// Stored egui::Context for triggering immediate repaints
-// from background threads (e.g. tray listener → auth task).
-static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
-
-/// Called once from the main thread to store the egui context.
-pub fn set_egui_ctx(ctx: egui::Context) {
-    let _ = EGUI_CTX.set(ctx);
+struct UiRepaint {
+    ctx: egui::Context,
+    window_hidden: Arc<AtomicBool>,
 }
 
-/// Trigger an immediate UI repaint. Safe to call from any thread.
-/// No-op if set_egui_ctx hasn't been called yet.
+impl UiRepaint {
+    fn request_if_visible(&self) {
+        // The first frame after tray restore reads the latest shared state.
+        if !self.window_hidden.load(Ordering::Acquire) {
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+static UI: OnceLock<UiRepaint> = OnceLock::new();
+
+/// Called once from the main thread to store the egui context.
+pub fn set_egui_ctx(ctx: egui::Context, window_hidden: Arc<AtomicBool>) {
+    let _ = UI.set(UiRepaint { ctx, window_hidden });
+}
+
+/// Background data changes need a frame only while the window is shown.
 pub fn request_ui_repaint() {
-    if let Some(ctx) = EGUI_CTX.get() {
-        ctx.request_repaint();
+    if let Some(ui) = UI.get() {
+        ui.request_if_visible();
+    }
+}
+
+/// A tray restore must reach App::logic even while the window is hidden.
+pub fn wake_ui_for_restore() {
+    if let Some(ui) = UI.get() {
+        ui.ctx.request_repaint();
     }
 }
 
@@ -328,6 +347,26 @@ fn current_ui_log_time() -> String {
 mod tests {
     use super::*;
     use crate::service::config::AppConfig;
+
+    #[test]
+    fn background_updates_only_wake_a_visible_window() {
+        let ui = UiRepaint {
+            ctx: egui::Context::default(),
+            window_hidden: Arc::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.ctx.set_repaint_observer(move |info| {
+            tx.send(info.delay).unwrap();
+        });
+        for hidden in [false, true, false] {
+            ui.window_hidden.store(hidden, Ordering::Release);
+            ui.request_if_visible();
+            assert_eq!(
+                rx.try_recv().ok(),
+                (!hidden).then_some(std::time::Duration::ZERO)
+            );
+        }
+    }
 
     fn format_ui_log_message(now: chrono::DateTime<chrono::Local>, msg: &str) -> String {
         format!("[{}] {}", now.format("%m/%d %H:%M"), msg)

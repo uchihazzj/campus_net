@@ -394,13 +394,13 @@ impl CampusNetApp {
             }
             if !diagnostic.report.is_empty() && ui.button(t.diagnostic_copy).clicked() {
                 // egui's normal clipboard output; no OS process or file I/O here.
-                ui.output_mut(|output| output.copied_text = diagnostic.report.clone());
+                ui.ctx().copy_text(diagnostic.report.clone());
             }
         });
         match diagnostic.status {
             RunStatus::Running => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
+                    super::presentation::loading_indicator(ui);
                     ui.label(if diagnostic.phase == FunctionalPhase::Restoring {
                         t.diagnostic_restoring
                     } else {
@@ -451,7 +451,7 @@ impl CampusNetApp {
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(ui.available_width())
                                     .desired_rows(5)
-                                    .frame(false),
+                                    .frame(egui::Frame::NONE),
                             );
                         });
                 });

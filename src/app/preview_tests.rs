@@ -45,7 +45,7 @@ fn fixture(lang: Lang, state: LoginState) -> CampusNetApp {
     CampusNetApp {
         state: Arc::new(Mutex::new(s)),
         _tray_icon: None,
-        window_hidden: false,
+        window_hidden: Arc::default(),
         pending_delete: None,
         server_draft: server.clone(),
         server_original: server,
@@ -73,10 +73,10 @@ fn context(light: bool) -> Context {
         egui::Theme::Dark
     });
     super::configure_style(&ctx);
-    ctx.style_mut(|style| style.animation_time = 0.0);
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
     if let Some(font) = crate::load_cjk_font() {
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("cjk_font".into(), font);
+        fonts.font_data.insert("cjk_font".into(), font.into());
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             fonts
                 .families
@@ -97,42 +97,143 @@ fn render(
 ) -> (Context, FullOutput) {
     let ctx = context(light);
     let config_before = serde_json::to_value(&app.state.lock().unwrap().config).unwrap();
-    let mut textures = egui::TexturesDelta::default();
+    let mut textures = PreviewTextures::default();
     let mut output = FullOutput::default();
     for frame in 0..5 {
-        output = ctx.run(
+        output = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]))),
                 time: Some(frame as f64 / 60.0),
                 ..Default::default()
             },
-            |ctx| app.render_content(ctx),
+            |ui| app.render_content(ui),
         );
-        textures.append(std::mem::take(&mut output.textures_delta));
+        textures.collect(&mut output);
     }
-    output.textures_delta = textures;
     let s = app.state.lock().unwrap();
     assert_eq!(serde_json::to_value(&s.config).unwrap(), config_before);
     assert_eq!((s.auth_generation, s.online_query_generation), (0, 0));
     assert!(!s.auth_busy && !s.online_query_busy && !s.config_save_pending && !s.autostart_busy);
     drop(s);
-    export_preview(&ctx, &output, size, name);
+    export_preview(&textures, &ctx, &output, size, name);
     (ctx, output)
 }
 
 fn text_rect(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<Rect> {
-    fn find(shape: &Shape, text: &str) -> Option<Rect> {
+    matching_text_rect(shapes, |s| s.contains(text))
+}
+
+fn matching_text_rect(
+    shapes: &[egui::epaint::ClippedShape],
+    matches: impl Fn(&str) -> bool,
+) -> Option<Rect> {
+    fn find(shape: &Shape, matches: &dyn Fn(&str) -> bool) -> Option<Rect> {
         match shape {
-            Shape::Text(shape) if shape.galley.job.text.contains(text) => {
+            Shape::Text(shape) if matches(&shape.galley.job.text) => {
                 Some(Rect::from_min_size(shape.pos, shape.galley.size()))
             }
-            Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+            Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, matches)),
             _ => None,
         }
     }
     shapes.iter().find_map(|shape| {
-        find(&shape.shape, text).filter(|rect| shape.clip_rect.contains_rect(*rect))
+        find(&shape.shape, &matches).filter(|rect| shape.clip_rect.contains_rect(*rect))
     })
+}
+
+#[test]
+fn only_visible_loading_indicators_schedule_delayed_frames() {
+    use std::time::Duration;
+
+    use eframe::App;
+
+    let ctx = Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut app = fixture(Lang::English, LoginState::Online);
+    for (hidden, busy) in [(false, false), (false, true), (true, true), (false, false)] {
+        app.window_hidden
+            .store(hidden, std::sync::atomic::Ordering::Relaxed);
+        app.state.lock().unwrap().online_query_busy = busy;
+        ctx.request_repaint();
+        let mut output = FullOutput::default();
+        for _ in 0..5 {
+            output = ctx.run_ui(RawInput::default(), |ui| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+            });
+            output.textures_delta.clear();
+        }
+        let viewport = &output.viewport_output[&egui::ViewportId::ROOT];
+        assert!(viewport.commands.is_empty());
+        if busy && !hidden {
+            assert!(
+                (Duration::from_millis(30)..=Duration::from_millis(150))
+                    .contains(&viewport.repaint_delay),
+                "visible spinner repaint delay: {:?}",
+                viewport.repaint_delay
+            );
+        } else {
+            assert_eq!(viewport.repaint_delay, Duration::MAX);
+        }
+        assert_eq!(
+            text_rect(&output.shapes, app.t().window_title).is_none(),
+            hidden
+        );
+    }
+}
+
+#[test]
+fn scrolling_past_a_pending_query_stops_its_animation_and_keeps_the_footer() {
+    use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase, ViewportId};
+
+    let mut app = fixture(Lang::Chinese, LoginState::LoggedOut);
+    app.state.lock().unwrap().online_query_busy = true;
+    let t = app.t();
+    let ctx = context(false);
+    let mut draw = |delta| {
+        let mut events = Vec::new();
+        if delta != 0.0 {
+            events.push(Event::PointerMoved(pos2(30.0, 100.0)));
+            events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, delta),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            });
+        }
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 280.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render_content(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let mut out = draw(0.0);
+    for _ in 0..4 {
+        out = draw(0.0);
+    }
+    let footer = text_rect(&out.shapes, "GitHub").unwrap();
+    assert!(text_rect(&out.shapes, t.window_title).is_some());
+    assert!(out.viewport_output[&ViewportId::ROOT].repaint_delay < std::time::Duration::MAX);
+    draw(-500.0);
+    for _ in 0..60 {
+        out = draw(0.0);
+        if out.viewport_output[&ViewportId::ROOT].repaint_delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    assert_eq!(text_rect(&out.shapes, "GitHub"), Some(footer));
+    assert!(text_rect(&out.shapes, t.section_log).is_some());
+    assert!(text_rect(&out.shapes, t.window_title).is_none());
+    assert_eq!(
+        out.viewport_output[&ViewportId::ROOT].repaint_delay,
+        std::time::Duration::MAX
+    );
 }
 
 #[test]
@@ -209,9 +310,9 @@ fn account_dialog_actions_remain_inside_the_minimum_window() {
             false,
             &format!("{prefix}_add_small"),
         );
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let window = ctx
-            .memory(|m| m.area_rect(egui::Id::new("account_edit")))
+            .memory(|m| m.area_rect(egui::Id::unique("account_edit")))
             .unwrap();
         assert!(
             screen.expand(1.0).contains_rect(window),
@@ -231,13 +332,69 @@ fn account_dialog_actions_remain_inside_the_minimum_window() {
             &format!("{prefix}_delete_small"),
         );
         let window = ctx
-            .memory(|m| m.area_rect(egui::Id::new("delete_account")))
+            .memory(|m| m.area_rect(egui::Id::unique("delete_account")))
             .unwrap();
         assert!(
             screen.expand(1.0).contains_rect(window),
             "delete dialog overflow: {window:?}"
         );
         assert!(screen.contains_rect(text_rect(&out.shapes, t.btn_cancel).unwrap()));
+    }
+}
+
+#[test]
+fn account_dialog_accepts_chinese_ime_input_at_high_dpi() {
+    use egui::{Event, ImeEvent};
+
+    for scale in [1.25, 1.5, 2.0] {
+        let mut app = fixture(Lang::Chinese, LoginState::LoggedOut);
+        app.show_add_dialog = true;
+        app.edit_username = "preview-".into();
+        let ctx = context(false);
+        let mut draw = |events| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 280.0))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut out = ctx.run_ui(input, |ui| app.render_content(ui));
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..3 {
+            draw(vec![]);
+        }
+        let out = draw(vec![]);
+        assert_eq!(out.pixels_per_point, scale);
+        let pos = matching_text_rect(&out.shapes, |s| s == "preview-")
+            .unwrap()
+            .right_center()
+            + vec2(3.0, 0.0);
+        for pressed in [true, false] {
+            draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        let composing = draw(vec![Event::Ime(ImeEvent::Preedit {
+            text: "xiao".into(),
+            active_range_chars: None,
+        })]);
+        assert!(text_rect(&composing.shapes, "preview-xiao").is_some());
+        let out = draw(vec![Event::Ime(ImeEvent::Commit("校".into()))]);
+        assert_eq!(app.edit_username, "preview-校");
+        assert!(text_rect(&out.shapes, "preview-校").is_some());
+        assert!(!app.state.lock().unwrap().config_save_pending);
     }
 }
 
@@ -291,14 +448,14 @@ fn version_and_update_actions_stay_visible_in_the_minimum_window() {
             ] {
                 let rect = text_rect(&out.shapes, label).expect("version control must be visible");
                 assert!(
-                    ctx.screen_rect().contains_rect(rect),
+                    ctx.content_rect().contains_rect(rect),
                     "{prefix} {name} {label}: {rect:?}"
                 );
             }
             if name == "available" {
                 for label in ["v9.9.9", t.btn_auto_update, t.btn_open_release] {
                     assert!(ctx
-                        .screen_rect()
+                        .content_rect()
                         .contains_rect(text_rect(&out.shapes, label).unwrap()));
                 }
             }
@@ -314,7 +471,7 @@ fn version_and_update_actions_stay_visible_in_the_minimum_window() {
                 );
             }
             let main_status = text_rect(&out.shapes, t.campus_auth_logged_in).unwrap();
-            assert!(ctx.screen_rect().contains_rect(main_status));
+            assert!(ctx.content_rect().contains_rect(main_status));
             assert!(main_status.bottom() < text_rect(&out.shapes, t.section_about).unwrap().top());
         }
     }
@@ -399,7 +556,7 @@ fn expanded_settings_keep_server_drafts_out_of_live_config() {
     let ctx = context(false);
     // Only click the two section headers; never click config/action controls.
     let size = [420.0, 1150.0];
-    let mut textures = egui::TexturesDelta::default();
+    let mut textures = PreviewTextures::default();
     let mut out = FullOutput::default();
     let mut click = pos2(0.0, 0.0);
     let t = app.t();
@@ -429,32 +586,34 @@ fn expanded_settings_keep_server_drafts_out_of_live_config() {
         } else {
             vec![egui::Event::PointerGone]
         };
-        out = ctx.run(
+        out = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]))),
                 time: Some(frame as f64 / 60.0),
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.render_settings(ui));
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| app.render_settings(ui));
             },
         );
-        textures.append(std::mem::take(&mut out.textures_delta));
+        textures.collect(&mut out);
     }
-    out.textures_delta = textures;
     let invalid = text_rect(&out.shapes, t.server_invalid_hint).unwrap();
-    assert!(ctx.screen_rect().contains_rect(invalid));
+    assert!(ctx.content_rect().contains_rect(invalid));
     assert!(text_rect(&out.shapes, t.section_auth_params).is_some());
     assert!(text_rect(&out.shapes, t.enable_online_sessions).is_some());
     assert!(text_rect(&out.shapes, t.online_sessions_interval).is_some());
-    assert!(text_rect(&out.shapes, "5 min").is_some());
+    // DragValue paints its number and suffix as separate text shapes.
+    let value = matching_text_rect(&out.shapes, |s| s == "5").unwrap();
+    let unit = matching_text_rect(&out.shapes, |s| s.trim() == t.minutes_unit).unwrap();
+    assert!(value.right() <= unit.left() && unit.y_range().contains(value.center().y));
     assert_eq!(
         serde_json::to_value(&app.state.lock().unwrap().config).unwrap(),
         before
     );
     assert!(!app.state.lock().unwrap().config_save_pending);
-    export_preview(&ctx, &out, size, "en_settings_small");
+    export_preview(&textures, &ctx, &out, size, "en_settings_small");
 }
 
 #[test]
@@ -531,7 +690,7 @@ fn diagnostic_report_copies_without_running_network_or_changing_config() {
         let ctx = context(false);
         let size = [420.0, 650.0];
         let t = app.t();
-        let mut textures = egui::TexturesDelta::default();
+        let mut textures = PreviewTextures::default();
         let mut out = FullOutput::default();
         let mut click = pos2(0.0, 0.0);
         let mut copied = String::new();
@@ -557,21 +716,23 @@ fn diagnostic_report_copies_without_running_network_or_changing_config() {
             } else {
                 vec![egui::Event::PointerGone]
             };
-            out = ctx.run(
+            out = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0], size[1]))),
                     time: Some(frame as f64 / 60.0),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.render_diagnostics(ui));
+                |root| {
+                    egui::CentralPanel::default().show(root, |ui| app.render_diagnostics(ui));
                 },
             );
-            if !out.platform_output.copied_text.is_empty() {
-                copied = out.platform_output.copied_text.clone();
+            for command in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    copied.clone_from(text);
+                }
             }
-            textures.append(std::mem::take(&mut out.textures_delta));
+            textures.collect(&mut out);
         }
         assert_eq!(copied, report);
         for label in [
@@ -581,7 +742,7 @@ fn diagnostic_report_copies_without_running_network_or_changing_config() {
             t.diagnostic_details,
         ] {
             let rect = text_rect(&out.shapes, label).unwrap();
-            assert!(ctx.screen_rect().contains_rect(rect), "{label}: {rect:?}");
+            assert!(ctx.content_rect().contains_rect(rect), "{label}: {rect:?}");
         }
         let s = app.state.lock().unwrap();
         assert_eq!(serde_json::to_value(&s.config).unwrap(), before);
@@ -589,8 +750,13 @@ fn diagnostic_report_copies_without_running_network_or_changing_config() {
         assert_eq!(s.auth_generation, 0);
         assert!(!s.auth_busy && !s.config_save_pending && !s.online_query_busy);
         drop(s);
-        out.textures_delta = textures;
-        export_preview(&ctx, &out, size, &format!("{prefix}_diagnostic_report"));
+        export_preview(
+            &textures,
+            &ctx,
+            &out,
+            size,
+            &format!("{prefix}_diagnostic_report"),
+        );
     }
 }
 
@@ -612,10 +778,10 @@ fn diagnostic_running_and_save_failure_controls_fit_a_small_window() {
             let ctx = context(false);
             let size = [420.0, 400.0];
             let t = app.t();
-            let mut textures = egui::TexturesDelta::default();
+            let mut textures = PreviewTextures::default();
             let mut out = FullOutput::default();
             for frame in 0..5 {
-                out = ctx.run(
+                out = ctx.run_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             pos2(0.0, 0.0),
@@ -624,11 +790,11 @@ fn diagnostic_running_and_save_failure_controls_fit_a_small_window() {
                         time: Some(frame as f64 / 60.0),
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| app.render_diagnostics(ui));
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| app.render_diagnostics(ui));
                     },
                 );
-                textures.append(std::mem::take(&mut out.textures_delta));
+                textures.collect(&mut out);
             }
             let label = if status == RunStatus::Running {
                 t.btn_cancel
@@ -636,13 +802,18 @@ fn diagnostic_running_and_save_failure_controls_fit_a_small_window() {
                 t.diagnostic_save_failed
             };
             assert!(ctx
-                .screen_rect()
+                .content_rect()
                 .contains_rect(text_rect(&out.shapes, label).unwrap()));
             assert!(ctx
-                .screen_rect()
+                .content_rect()
                 .contains_rect(text_rect(&out.shapes, t.diagnostic_copy).unwrap()));
-            out.textures_delta = textures;
-            export_preview(&ctx, &out, size, &format!("{prefix}_diagnostic_{name}"));
+            export_preview(
+                &textures,
+                &ctx,
+                &out,
+                size,
+                &format!("{prefix}_diagnostic_{name}"),
+            );
         }
     }
 }
@@ -664,10 +835,10 @@ fn functional_test_warning_account_and_restore_status_are_visible_without_starti
             let ctx = context(false);
             let size = [420.0, 650.0];
             let t = app.t();
-            let mut textures = egui::TexturesDelta::default();
+            let mut textures = PreviewTextures::default();
             let mut out = FullOutput::default();
             for frame in 0..5 {
-                out = ctx.run(
+                out = ctx.run_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             pos2(0.0, 0.0),
@@ -676,11 +847,11 @@ fn functional_test_warning_account_and_restore_status_are_visible_without_starti
                         time: Some(frame as f64 / 60.0),
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| app.render_diagnostics(ui));
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| app.render_diagnostics(ui));
                     },
                 );
-                textures.append(std::mem::take(&mut out.textures_delta));
+                textures.collect(&mut out);
             }
             for label in [
                 t.diagnostic_account,
@@ -688,7 +859,7 @@ fn functional_test_warning_account_and_restore_status_are_visible_without_starti
                 t.diagnostic_full_start,
             ] {
                 assert!(
-                    ctx.screen_rect()
+                    ctx.content_rect()
                         .contains_rect(text_rect(&out.shapes, label).unwrap()),
                     "{label}"
                 );
@@ -698,8 +869,8 @@ fn functional_test_warning_account_and_restore_status_are_visible_without_starti
                 assert!(text_rect(&out.shapes, t.diagnostic_cancel_restore).is_none());
             }
             assert!(!app.state.lock().unwrap().auth_busy);
-            out.textures_delta = textures;
             export_preview(
+                &textures,
                 &ctx,
                 &out,
                 size,
@@ -712,26 +883,51 @@ fn functional_test_warning_account_and_restore_status_are_visible_without_starti
     }
 }
 
+// The previews have no GPU consumer. Discard any unapplied texture changes
+// even if a layout assertion fails, to avoid a second panic in TexturesDelta.
+#[derive(Default)]
+struct PreviewTextures(egui::TexturesDelta);
+
+impl PreviewTextures {
+    fn collect(&mut self, output: &mut FullOutput) {
+        self.0.append(std::mem::take(&mut output.textures_delta));
+    }
+}
+
+impl Drop for PreviewTextures {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Optional export for offline rasterization of actual egui triangles and atlas.
 /// Default tests write nothing. All data above is synthetic.
-fn export_preview(ctx: &Context, output: &FullOutput, size: [f32; 2], name: &str) {
+fn export_preview(
+    textures: &PreviewTextures,
+    ctx: &Context,
+    output: &FullOutput,
+    size: [f32; 2],
+    name: &str,
+) {
     let Ok(dir) = std::env::var("CNET_UI_PREVIEW_DIR") else {
         return;
     };
     use base64::Engine;
     use egui::epaint::{ImageData, Primitive};
     use serde_json::json;
-    let textures: Vec<_> = output
-        .textures_delta
+    let textures: Vec<_> = textures
+        .0
         .set
         .iter()
+        .flat_map(|(id, changes)| changes.iter().map(move |delta| (id, delta)))
         .map(|(id, delta)| {
-            let pixels: Vec<_> = match &delta.image {
-                ImageData::Color(image) => image.pixels.clone(),
-                ImageData::Font(image) => image.srgba_pixels(None).collect(),
-            };
-            let bytes: Vec<_> = pixels.iter().flat_map(|color| color.to_array()).collect();
-            json!({"id": format!("{id:?}"), "size": delta.image.size(), "pos": delta.pos,
+            let ImageData::Color(image) = &delta.image;
+            let bytes: Vec<_> = image
+                .pixels()
+                .iter()
+                .flat_map(|color| color.to_array())
+                .collect();
+            json!({"id": format!("{id:?}"), "size": delta.image.resolution(), "pos": delta.pos,
             "rgba": base64::engine::general_purpose::STANDARD.encode(bytes)})
         })
         .collect();

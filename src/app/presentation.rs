@@ -84,8 +84,32 @@ pub(super) fn tone_color(ui: &egui::Ui, tone: Tone) -> Color32 {
 pub(super) fn card_frame(ui: &egui::Ui) -> egui::Frame {
     egui::Frame::group(ui.style())
         .inner_margin(14.0)
-        .rounding(10.0)
+        .corner_radius(10)
         .fill(ui.visuals().window_fill())
+}
+
+/// egui's built-in spinner requests immediate repaints, even without vsync.
+/// Animate only the visible indicator on a timer; input can still repaint sooner.
+pub(super) fn loading_indicator(ui: &mut egui::Ui) {
+    const STEP: std::time::Duration = std::time::Duration::from_millis(80);
+    const DOTS: usize = 12;
+    let size = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let step = ui.input(|i| (i.time / STEP.as_secs_f64()) as usize % DOTS);
+    let color = ui.visuals().strong_text_color();
+    for i in 0..DOTS {
+        let angle = std::f32::consts::TAU * (step + i) as f32 / DOTS as f32;
+        let center = rect.center() + egui::Vec2::angled(angle) * (size * 0.35);
+        let opacity = 0.2 + 0.8 * i as f32 / (DOTS - 1) as f32;
+        ui.painter()
+            .circle_filled(center, size * 0.06, color.gamma_multiply(opacity));
+    }
+    ui.ctx().request_repaint_after(STEP);
 }
 
 pub(crate) fn configure_style(ctx: &egui::Context) {
@@ -134,10 +158,10 @@ pub(crate) fn configure_style(ctx: &egui::Context) {
             &mut visuals.widgets.hovered,
             &mut visuals.widgets.active,
         ] {
-            widget.rounding = 6.0.into();
+            widget.corner_radius = 6.into();
         }
-        visuals.window_rounding = 10.0.into();
-        visuals.menu_rounding = 8.0.into();
+        visuals.window_corner_radius = 10.into();
+        visuals.menu_corner_radius = 8.into();
     });
 }
 

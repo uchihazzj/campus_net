@@ -416,10 +416,13 @@ fn main() -> anyhow::Result<()> {
         native_options,
         Box::new(move |cc| {
             app::capture_main_hwnd(cc);
+            app.attach_ui(cc.egui_ctx.clone());
             app::configure_style(&cc.egui_ctx);
             if let Some(font_data) = load_cjk_font() {
                 let mut fonts = egui::FontDefinitions::default();
-                fonts.font_data.insert("cjk_font".to_owned(), font_data);
+                fonts
+                    .font_data
+                    .insert("cjk_font".to_owned(), font_data.into());
                 fonts
                     .families
                     .get_mut(&egui::FontFamily::Proportional)

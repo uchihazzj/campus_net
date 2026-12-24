@@ -29,13 +29,13 @@ pub fn render_log_panel(state: &SharedState, ui: &mut egui::Ui, t: &UiText) {
                         .font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY)
                         .desired_rows(5)
-                        .frame(false),
+                        .frame(egui::Frame::NONE),
                 );
             });
 
         ui.horizontal(|ui| {
             if ui.button(t.btn_copy).clicked() {
-                ui.output_mut(|output| output.copied_text = text.clone());
+                ui.ctx().copy_text(text.clone());
             }
             if ui.button(t.btn_clear).clicked() {
                 let mut s = state.lock().unwrap();

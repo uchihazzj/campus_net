@@ -42,7 +42,7 @@ fn render_online_ips(
                 ui.weak(t.online_ips_pending);
             }
             QueryStatus::Loading => {
-                ui.spinner();
+                super::presentation::loading_indicator(ui);
                 ui.small(t.online_ips_loading);
             }
             QueryStatus::Ready => {}
@@ -182,7 +182,7 @@ impl CampusNetApp {
                         ui.menu_button(t.btn_more, |ui| {
                             if ui.button(t.btn_edit).on_hover_text(t.hint_edit).clicked() {
                                 self.open_edit_dialog(user_idx);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .button(
@@ -192,7 +192,7 @@ impl CampusNetApp {
                                 .clicked()
                             {
                                 self.pending_delete = Some((user_idx, user.clone()));
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     });
@@ -373,11 +373,11 @@ impl CampusNetApp {
             )
         };
         egui::Window::new(t.delete_title)
-            .id(egui::Id::new("delete_account"))
+            .id(egui::Id::unique("delete_account"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width((ctx.screen_rect().width() - 48.0).clamp(200.0, 380.0))
+            .default_width((ctx.content_rect().width() - 48.0).clamp(200.0, 380.0))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(RichText::new(&expected.username).strong());
